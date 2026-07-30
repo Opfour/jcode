@@ -910,6 +910,99 @@ impl Agent {
 
                 self.validate_tool_allowed(&tc.name)?;
 
+                // Safety gate: check whether this tool needs user approval in
+                // interactive mode. Auto-allows read-only tools (read, grep, ls,
+                // glob, etc.) and requires permission for destructive tools
+                // (bash, write, edit, patch, mcp, spawn, etc.).
+                // The TUI or external tool can approve/deny via the SafetySystem
+                // file-based API (record_permission_via_file).
+                if self.requires_permission_gate(&tc) {
+                    let safety = jcode_base::safety::SafetySystem::new();
+                    let classification = safety.classify(&tc.name);
+                    if matches!(classification, jcode_base::safety::ActionTier::RequiresPermission) {
+                        let request = jcode_base::safety::PermissionRequest {
+                            id: jcode_base::safety::new_request_id(),
+                            action: tc.name.clone(),
+                            description: format!(
+                                "'{}' wants to run: {}",
+                                self.provider.model(),
+                                tc.intent.as_deref().unwrap_or(&tc.name)
+                            ),
+                            rationale: tc.intent.clone().unwrap_or_default(),
+                            urgency: jcode_base::safety::Urgency::Normal,
+                            wait: true,
+                            created_at: chrono::Utc::now(),
+                            context: Some(serde_json::json!({
+                                "session_id": self.session.id,
+                                "tool_call_id": tc.id,
+                            })),
+                        };
+
+                        let request_id = request.id.clone();
+                        match safety.request_permission(request) {
+                            jcode_base::safety::PermissionResult::Approved { .. } => {
+                                logging::info(&format!("Tool '{}' auto-approved", tc.name));
+                            }
+                            jcode_base::safety::PermissionResult::Denied { reason } => {
+                                logging::warn(&format!(
+                                    "Tool '{}' denied: {}",
+                                    tc.name, reason
+                                ));
+                                self.add_tool_error(&tc, &message_id, &reason)?;
+                                tool_results_dirty = true;
+                                continue;
+                            }
+                            jcode_base::safety::PermissionResult::Queued { .. } => {
+                                // Wait for external approval (TUI, IMAP poller, etc.)
+                                logging::info(&format!(
+                                    "Tool '{}' waiting for permission (request {})",
+                                    tc.name, request_id
+                                ));
+                                let decision =
+                                    wait_for_permission_decision(&safety, &request_id).await;
+                                match decision {
+                                    Ok(true) => {
+                                        logging::info(&format!(
+                                            "Tool '{}' approved by user",
+                                            tc.name
+                                        ));
+                                    }
+                                    Ok(false) => {
+                                        let msg = format!(
+                                            "Permission denied for '{}'",
+                                            tc.name
+                                        );
+                                        logging::info(&msg);
+                                        self.add_tool_error(&tc, &message_id, &msg)?;
+                                        tool_results_dirty = true;
+                                        continue;
+                                    }
+                                    Err(_timeout) => {
+                                        let msg = format!(
+                                            "Permission timed out for '{}'",
+                                            tc.name
+                                        );
+                                        logging::warn(&msg);
+                                        self.add_tool_error(&tc, &message_id, &msg)?;
+                                        tool_results_dirty = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                            _ => {
+                                let msg = format!(
+                                    "Permission system unavailable for '{}'",
+                                    tc.name
+                                );
+                                logging::warn(&msg);
+                                self.add_tool_error(&tc, &message_id, &msg)?;
+                                tool_results_dirty = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
                 let is_native_tool = JCODE_NATIVE_TOOLS.contains(&tc.name.as_str());
 
                 // Check if SDK already executed this tool

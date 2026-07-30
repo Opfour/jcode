@@ -5,6 +5,7 @@ mod environment;
 mod inline_tail;
 mod interrupts;
 mod messages;
+mod permission_gate;
 mod prompting;
 mod provider;
 mod response_recovery;
