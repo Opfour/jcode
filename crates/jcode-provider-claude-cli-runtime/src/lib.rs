@@ -28,7 +28,8 @@ use tokio_stream::wrappers::ReceiverStream;
 static CLAUDE_CLI_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 const DEFAULT_MODEL: &str = "claude-opus-4-6";
-const DEFAULT_PERMISSION_MODE: &str = "bypassPermissions";
+const DEFAULT_PERMISSION_MODE: &str = "default"; // Respect Claude's native permission prompts by default.
+// Set JCODE_CLAUDE_CLI_PERMISSION_MODE=bypassPermissions to restore old behavior.
 
 /// Maximum number of retries for transient errors.
 ///
