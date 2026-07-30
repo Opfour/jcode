@@ -73,11 +73,15 @@ impl SessionSpawnContext {
         default_kind: &str,
         session_id: &str,
     ) -> crate::terminal_launch::TerminalCommand {
-        command = command
-            .kind(self.kind.as_deref().unwrap_or(default_kind))
-            .session_id(session_id);
+        let kind = self.kind.as_deref().unwrap_or(default_kind);
+        command = command.kind(kind).session_id(session_id);
         for (key, value) in &self.extra_env {
             command = command.spawn_env(key.clone(), value.clone());
+        }
+        // Swarm sub-agents run in restricted mode: no bash, write, edit, patch,
+        // mcp connect, or spawn. They get read-only + coordination tools only.
+        if kind == "swarm-agent" {
+            command = command.spawn_env("JCODE_RESTRICTED_MODE".into(), "1".into());
         }
         if !self.client_terminal_env.is_empty() {
             command = command.client_terminal_env(self.client_terminal_env.clone());

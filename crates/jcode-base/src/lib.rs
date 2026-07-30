@@ -72,6 +72,8 @@ pub mod registry;
 pub mod runtime_memory_log;
 pub mod safety;
 pub mod secret_input;
+pub mod remote_sessions;
+pub mod restricted;
 pub mod session;
 pub mod session_list_cache;
 pub mod session_metrics;
