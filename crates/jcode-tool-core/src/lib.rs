@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use jcode_agent_runtime::InterruptSignal;
 use jcode_message_types::ToolDefinition;
@@ -110,6 +110,43 @@ impl ToolContext {
         } else {
             path.to_path_buf()
         }
+    }
+
+    /// Resolves a path with bounds checking to prevent path-traversal attacks.
+    /// Canonicalizes the result and verifies it is within the working directory.
+    /// Returns Err if the path escapes the working directory or cannot be resolved.
+    pub fn resolve_path_safe(&self, path: &Path) -> Result<PathBuf> {
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(ref base) = self.working_dir {
+            base.join(path)
+        } else {
+            return Err(anyhow::anyhow!(
+                "no working directory set; cannot validate path: {}",
+                path.display()
+            ));
+        };
+
+        // Canonicalize to resolve .. and symlinks
+        let canonical = resolved.canonicalize().with_context(|| {
+            format!("failed to resolve path: {}", resolved.display())
+        })?;
+
+        // Bounds check: must be within working directory
+        if let Some(ref wd) = self.working_dir {
+            let wd_canonical = wd.canonicalize().with_context(|| {
+                format!("failed to resolve working directory: {}", wd.display())
+            })?;
+            if !canonical.starts_with(&wd_canonical) {
+                return Err(anyhow::anyhow!(
+                    "path traversal blocked: {} is outside working directory {}",
+                    canonical.display(),
+                    wd_canonical.display()
+                ));
+            }
+        }
+
+        Ok(canonical)
     }
 }
 
