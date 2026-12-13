@@ -1268,6 +1268,58 @@ impl Agent {
                 executed_valid_call = true;
                 self.validate_tool_allowed(&tc.name)?;
 
+                // Restricted mode: a swarm sub-agent gets read-only and
+                // coordination tools only. The coordinator sets
+                // JCODE_RESTRICTED_MODE=1 on spawn.
+                if jcode_base::restricted::is_restricted_mode()
+                    && !jcode_base::restricted::tool_allowed_in_restricted_mode(&tc.name)
+                {
+                    let msg = format!(
+                        "Tool '{}' is not available in restricted mode (swarm sub-agent)",
+                        tc.name
+                    );
+                    logging::warn(&msg);
+                    self.add_message(
+                        Role::User,
+                        vec![ContentBlock::ToolResult {
+                            tool_use_id: tc.id.clone(),
+                            content: msg,
+                            is_error: Some(true),
+                        }],
+                    );
+                    tool_results_dirty = true;
+                    continue;
+                }
+
+                // Optional interactive permission gate (JCODE_PERMISSION_GATE=1).
+                // Fails closed: an unanswered request denies the call.
+                if permission_gate::enabled() && permission_gate::requires_permission(&tc.name) {
+                    let model = self.provider.model();
+                    match permission_gate::request_permission(
+                        &self.session.id,
+                        &tc.name,
+                        tc.intent.as_deref(),
+                        &model,
+                    )
+                    .await
+                    {
+                        permission_gate::GateOutcome::Allowed => {}
+                        permission_gate::GateOutcome::Denied(reason) => {
+                            logging::warn(&reason);
+                            self.add_message(
+                                Role::User,
+                                vec![ContentBlock::ToolResult {
+                                    tool_use_id: tc.id.clone(),
+                                    content: reason,
+                                    is_error: Some(true),
+                                }],
+                            );
+                            tool_results_dirty = true;
+                            continue;
+                        }
+                    }
+                }
+
                 let is_native_tool = JCODE_NATIVE_TOOLS.contains(&tc.name.as_str());
 
                 // Check if SDK already executed this tool

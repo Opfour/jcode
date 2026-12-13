@@ -72,14 +72,16 @@ impl Tool for PatchTool {
             return Err(anyhow::anyhow!("No valid patches found in input"));
         }
 
+        // Resolve every target up front, so a traversal attempt fails the entire
+        // batch before any lock is taken or any file is touched.
+        let resolved_paths = patches
+            .iter()
+            .map(|patch| ctx.resolve_path_safe(Path::new(&patch.path)))
+            .collect::<Result<Vec<_>>>()?;
+
         // Watch config.toml across the whole invocation so an edit that lands
         // on it is reported regardless of which patch produced it.
-        let _locks = super::file_lock::lock_all(
-            patches
-                .iter()
-                .map(|patch| ctx.resolve_path(Path::new(&patch.path))),
-        )
-        .await;
+        let _locks = super::file_lock::lock_all(resolved_paths.clone()).await;
         let config_watch = super::config_edit_notice::ConfigEditWatch::begin();
         let mut results = Vec::new();
 
@@ -87,8 +89,7 @@ impl Tool for PatchTool {
         // Never apply a later failure after silently overwriting earlier files.
         let mut prepared = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for patch in &patches {
-            let path = ctx.resolve_path(Path::new(&patch.path));
+        for (patch, path) in patches.iter().zip(resolved_paths) {
             let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             anyhow::ensure!(seen.insert(key), "duplicate patch path: {}", path.display());
             prepared.push(prepare_patch(patch, path).await?);

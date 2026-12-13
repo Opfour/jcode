@@ -117,6 +117,14 @@ impl SessionSpawnContext {
         for (key, value) in &self.extra_env {
             command = command.spawn_env(key.clone(), value.clone());
         }
+        // Swarm sub-agents run in restricted mode: no bash, write, edit, patch,
+        // mcp connect, or spawn. They get read-only + coordination tools only.
+        if self.kind.as_deref().unwrap_or(default_kind) == "swarm-agent" {
+            command = command.spawn_env(
+                String::from("JCODE_RESTRICTED_MODE"),
+                String::from("1"),
+            );
+        }
         if !self.runtime_env.is_empty() {
             command = command.runtime_env(self.runtime_env.clone());
         }

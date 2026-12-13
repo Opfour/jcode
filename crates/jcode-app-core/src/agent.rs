@@ -9,6 +9,7 @@ mod idle_hibernation;
 mod inline_tail;
 mod interrupts;
 mod messages;
+mod permission_gate;
 #[cfg(test)]
 mod model_usage_tests;
 mod prompting;

@@ -102,6 +102,24 @@ impl Tool for ApplyPatchTool {
         }
         let hunks = parse_apply_patch(&params.patch_text)?;
 
+        // Resolve every touched path up front, so a traversal attempt fails the
+        // whole invocation before any lock is taken or any file is written.
+        let mut targets: std::collections::HashMap<String, std::path::PathBuf> =
+            std::collections::HashMap::new();
+        for hunk in &hunks {
+            let (path, destination) = match hunk {
+                PatchHunk::AddFile { path, .. } | PatchHunk::DeleteFile { path } => (path, None),
+                PatchHunk::UpdateFile { path, move_to, .. } => (path, move_to.as_ref()),
+            };
+            for candidate in std::iter::once(path).chain(destination) {
+                if !targets.contains_key(candidate) {
+                    let resolved = ctx.resolve_path_safe(Path::new(candidate))?;
+                    targets.insert(candidate.clone(), resolved);
+                }
+            }
+        }
+        let resolve_target = |path: &str| -> std::path::PathBuf { targets[path].clone() };
+
         // A patch can reach config.toml through any hunk kind (add, update,
         // move), so watch the file across the whole invocation rather than
         // threading before/after content through each branch.
@@ -117,7 +135,7 @@ impl Tool for ApplyPatchTool {
             };
             std::iter::once(path)
                 .chain(destination)
-                .map(|path| ctx.resolve_path(Path::new(path)))
+                .map(|path| resolve_target(path))
                 .collect::<Vec<_>>()
         }))
         .await;
@@ -129,7 +147,7 @@ impl Tool for ApplyPatchTool {
             };
             for path in std::iter::once(path).chain(destination) {
                 if !before.contains_key(path) {
-                    let resolved = ctx.resolve_path(Path::new(path));
+                    let resolved = resolve_target(path);
                     before.insert(path.clone(), super::file_diff::snapshot(&resolved).await);
                 }
             }
@@ -141,7 +159,7 @@ impl Tool for ApplyPatchTool {
         for hunk in &hunks {
             match hunk {
                 PatchHunk::AddFile { path, contents } => {
-                    let resolved = ctx.resolve_path(Path::new(path));
+                    let resolved = resolve_target(path);
                     if let Some(parent) = resolved.parent() {
                         tokio::fs::create_dir_all(parent).await?;
                     }
@@ -173,7 +191,7 @@ impl Tool for ApplyPatchTool {
                     }
                 }
                 PatchHunk::DeleteFile { path } => {
-                    let resolved = ctx.resolve_path(Path::new(path));
+                    let resolved = resolve_target(path);
                     // `resolve_path` passes absolute paths through unchanged, so
                     // a patch can name any file on disk. The bash gate does not
                     // cover this path, so apply the same absolute deny here
@@ -218,13 +236,13 @@ impl Tool for ApplyPatchTool {
                     move_to,
                     chunks,
                 } => {
-                    let resolved = ctx.resolve_path(Path::new(path));
+                    let resolved = resolve_target(path);
                     match apply_update_chunks(&resolved, chunks).await {
                         Ok((old_contents, new_contents)) => {
                             let diff = generate_diff_summary(&old_contents, &new_contents);
                             let delta = super::edit_stats::line_delta(&old_contents, &new_contents);
                             if let Some(dest) = move_to {
-                                let dest_resolved = ctx.resolve_path(Path::new(dest));
+                                let dest_resolved = resolve_target(dest);
                                 if let Some(parent) = dest_resolved.parent() {
                                     tokio::fs::create_dir_all(parent).await?;
                                 }
@@ -346,7 +364,7 @@ impl Tool for ApplyPatchTool {
             for path in before.keys() {
                 after.insert(
                     path.clone(),
-                    super::file_diff::snapshot(&ctx.resolve_path(Path::new(path))).await,
+                    super::file_diff::snapshot(&resolve_target(path)).await,
                 );
             }
             let mut combined = std::collections::BTreeSet::new();

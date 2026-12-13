@@ -274,6 +274,22 @@ impl SafetySystem {
         self.queue.lock().map(|q| q.clone()).unwrap_or_default()
     }
 
+    /// Return recorded decisions (most recent last).
+    ///
+    /// Callers that wait on a request id use this to tell an approval from a
+    /// denial: both remove the request from the queue.
+    pub fn decisions(&self) -> Vec<Decision> {
+        self.history.lock().map(|h| h.clone()).unwrap_or_default()
+    }
+
+    /// Look up the recorded decision for a single request id.
+    pub fn decision_for(&self, request_id: &str) -> Option<Decision> {
+        self.history
+            .lock()
+            .ok()
+            .and_then(|h| h.iter().rev().find(|d| d.request_id == request_id).cloned())
+    }
+
     /// Append an action to the in-memory log.
     pub fn log_action(&self, log: ActionLog) {
         if let Ok(mut actions) = self.actions.lock() {

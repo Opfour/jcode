@@ -87,6 +87,7 @@ pub mod provider_activity;
 pub mod provider_catalog;
 pub mod recent_session_index;
 pub mod registry;
+pub mod restricted;
 pub mod runtime_activity;
 pub mod runtime_memory_log;
 pub mod safety;

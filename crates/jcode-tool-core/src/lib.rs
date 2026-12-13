@@ -1,5 +1,5 @@
 #![deny(unsafe_code)]
-use anyhow::Result;
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use jcode_agent_runtime::InterruptSignal;
 use jcode_message_types::ToolDefinition;
@@ -126,6 +126,88 @@ impl ToolContext {
             path.to_path_buf()
         }
     }
+
+    /// Resolve a mutating tool target and verify it stays inside the session
+    /// working directory.
+    ///
+    /// `resolve_path` passes absolute paths through unchanged and never
+    /// collapses `..`, so a write/edit/patch can name any file on disk. This
+    /// variant canonicalizes the target (and, for files that do not exist yet,
+    /// the deepest existing ancestor plus the missing tail) and rejects anything
+    /// outside the working directory, including escapes via `..` and symlinks.
+    pub fn resolve_path_safe(&self, path: &Path) -> Result<PathBuf> {
+        let base = self.working_dir.as_ref().ok_or_else(|| {
+            anyhow!(
+                "no working directory set; cannot validate path: {}",
+                path.display()
+            )
+        })?;
+
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base.join(path)
+        };
+
+        let base_canonical = base
+            .canonicalize()
+            .with_context(|| format!("failed to resolve working directory: {}", base.display()))?;
+
+        // Walk up to the deepest existing ancestor so creating new files (and
+        // new parent directories) inside the working directory still works.
+        let mut existing = resolved.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            if existing.exists() {
+                break;
+            }
+            match (existing.parent(), existing.file_name()) {
+                (Some(parent), Some(name)) => {
+                    tail.push(name.to_os_string());
+                    existing = parent;
+                }
+                _ => {
+                    return Err(anyhow!("cannot validate path: {}", resolved.display()));
+                }
+            }
+        }
+
+        let mut canonical = existing
+            .canonicalize()
+            .with_context(|| format!("failed to resolve path: {}", existing.display()))?;
+        for part in tail.iter().rev() {
+            canonical.push(part);
+        }
+
+        if !allowed_roots(base).iter().any(|root| canonical.starts_with(root)) {
+            return Err(anyhow!(
+                "path traversal blocked: {} is outside working directory {}",
+                canonical.display(),
+                base_canonical.display()
+            ));
+        }
+
+        Ok(canonical)
+    }
+}
+
+/// Roots a mutating tool may write to: the session working directory plus the
+/// jcode home (`$JCODE_HOME`, else `~/.jcode`), because the agent legitimately
+/// edits its own config there.
+fn allowed_roots(working_dir: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(canonical) = working_dir.canonicalize() {
+        roots.push(canonical);
+    }
+    let jcode_home = std::env::var_os("JCODE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".jcode")));
+    if let Some(home) = jcode_home
+        && let Ok(canonical) = home.canonicalize()
+    {
+        roots.push(canonical);
+    }
+    roots
 }
 
 /// A tool that can be executed by the agent.
@@ -168,6 +250,99 @@ pub trait Tool: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn context_with(dir: &Path) -> ToolContext {
+        ToolContext {
+            session_id: "s".into(),
+            message_id: "m".into(),
+            tool_call_id: "t".into(),
+            working_dir: Some(dir.to_path_buf()),
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: ToolExecutionMode::AgentTurn,
+        }
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jcode-resolve-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolve_path_safe_allows_relative_path_inside_working_dir() {
+        let dir = scratch_dir("inside");
+        std::fs::write(dir.join("file.txt"), "x").unwrap();
+        let ctx = context_with(&dir);
+        let resolved = ctx.resolve_path_safe(Path::new("file.txt")).unwrap();
+        assert_eq!(resolved, dir.canonicalize().unwrap().join("file.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_path_safe_allows_new_file_below_missing_parent() {
+        let dir = scratch_dir("newfile");
+        let ctx = context_with(&dir);
+        let resolved = ctx
+            .resolve_path_safe(Path::new("a/b/new.txt"))
+            .expect("creating new files inside the working dir must be allowed");
+        assert_eq!(
+            resolved,
+            dir.canonicalize().unwrap().join("a/b/new.txt")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_path_safe_blocks_parent_traversal() {
+        let dir = scratch_dir("escape");
+        let ctx = context_with(&dir);
+        let err = ctx
+            .resolve_path_safe(Path::new("../../etc/passwd"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("path traversal blocked"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_path_safe_blocks_absolute_path_outside_working_dir() {
+        let dir = scratch_dir("absolute");
+        let ctx = context_with(&dir);
+        let err = ctx
+            .resolve_path_safe(Path::new("/etc/hosts"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("path traversal blocked"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_path_safe_blocks_symlink_escape() {
+        let dir = scratch_dir("symlink");
+        let outside = scratch_dir("symlink-target");
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+        let ctx = context_with(&dir);
+        let err = ctx
+            .resolve_path_safe(Path::new("link/evil.txt"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("path traversal blocked"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn resolve_path_safe_requires_a_working_dir() {
+        let mut ctx = context_with(Path::new("/tmp"));
+        ctx.working_dir = None;
+        assert!(ctx.resolve_path_safe(Path::new("file.txt")).is_err());
+    }
 
     #[test]
     fn subcall_ids_are_parent_scoped_and_retry_stable() {
